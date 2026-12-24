@@ -1,0 +1,161 @@
+name: Verify Before vs After (Token Redaction)
+
+on:
+  push:
+    branches: [ verify/before-after-token-redaction ]
+  workflow_dispatch:
+
+jobs:
+  before-fix:
+    name: "BEFORE fix (master) — reproduces token leak"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install -e .
+      - name: Reproduce token leak on master
+        run: |
+          python3 - <<'EOF'
+          import asyncio, os
+          from aiohttp import web
+          from telebot import asyncio_helper
+
+          DUMMY_SECRET = "FAKE_SECRET_TOKEN_FOR_CI_DEMO"
+          DUMMY_TOKEN = f"123456789:{DUMMY_SECRET}"
+
+          async def run_case(status, text, content_type="text/plain"):
+              async def handler(request):
+                  return web.Response(status=status, text=text, content_type=content_type)
+
+              app = web.Application()
+              app.router.add_route("*", "/bot{token}/{method}", handler)
+              runner = web.AppRunner(app)
+              await runner.setup()
+              site = web.TCPSite(runner, "127.0.0.1", 0)
+              await site.start()
+              port = site._server.sockets[0].getsockname()[1]
+
+              old_url = asyncio_helper.API_URL
+              try:
+                  asyncio_helper.API_URL = f"http://127.0.0.1:{port}/bot{{0}}/{{1}}"
+                  try:
+                      await asyncio_helper.get_me(DUMMY_TOKEN)
+                  except Exception as exc:
+                      return type(exc).__name__, str(exc)
+              finally:
+                  asyncio_helper.API_URL = old_url
+                  if asyncio_helper.session_manager.session:
+                      await asyncio_helper.session_manager.session.close()
+                      asyncio_helper.session_manager.session = None
+                  await runner.cleanup()
+
+          async def main():
+              http_name, http_msg = await run_case(502, "Bad Gateway")
+              json_name, json_msg = await run_case(200, "<html>not json</html>", "text/html")
+
+              print("=== BEFORE FIX (master) ===")
+              print(f"\n[{http_name}]:\n{http_msg}")
+              print(f"\nToken leaked in {http_name}? -> {DUMMY_SECRET in http_msg}")
+              print(f"\n[{json_name}]:\n{json_msg}")
+              print(f"\nToken leaked in {json_name}? -> {DUMMY_SECRET in json_msg}")
+
+              assert DUMMY_SECRET in http_msg, "Expected ApiHTTPException to leak token on master"
+              assert DUMMY_SECRET in json_msg, "Expected ApiInvalidJSONException to leak token on master"
+
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as f:
+                      f.write("## BEFORE Fix (`master`)\n\n")
+                      f.write(f"- **{http_name}** leaked secret token: `{DUMMY_SECRET in http_msg}`\n")
+                      f.write(f"```text\n{http_msg}\n```\n")
+                      f.write(f"- **{json_name}** leaked secret token: `{DUMMY_SECRET in json_msg}`\n")
+                      f.write(f"```text\n{json_msg}\n```\n")
+
+          asyncio.run(main())
+          EOF
+
+  after-fix:
+    name: "AFTER fix — verifies token is redacted & tests pass"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/redact-token-in-async-exceptions
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install -e .
+      - name: Verify no token leak after fix
+        run: |
+          python3 - <<'EOF'
+          import asyncio, os
+          from aiohttp import web
+          from telebot import asyncio_helper
+
+          DUMMY_SECRET = "FAKE_SECRET_TOKEN_FOR_CI_DEMO"
+          DUMMY_TOKEN = f"123456789:{DUMMY_SECRET}"
+
+          async def run_case(status, text, content_type="text/plain"):
+              async def handler(request):
+                  return web.Response(status=status, text=text, content_type=content_type)
+
+              app = web.Application()
+              app.router.add_route("*", "/bot{token}/{method}", handler)
+              runner = web.AppRunner(app)
+              await runner.setup()
+              site = web.TCPSite(runner, "127.0.0.1", 0)
+              await site.start()
+              port = site._server.sockets[0].getsockname()[1]
+
+              old_url = asyncio_helper.API_URL
+              try:
+                  asyncio_helper.API_URL = f"http://127.0.0.1:{port}/bot{{0}}/{{1}}"
+                  try:
+                      await asyncio_helper.get_me(DUMMY_TOKEN)
+                  except Exception as exc:
+                      return type(exc).__name__, str(exc)
+              finally:
+                  asyncio_helper.API_URL = old_url
+                  if asyncio_helper.session_manager.session:
+                      await asyncio_helper.session_manager.session.close()
+                      asyncio_helper.session_manager.session = None
+                  await runner.cleanup()
+
+          async def main():
+              http_name, http_msg = await run_case(502, "Bad Gateway")
+              json_name, json_msg = await run_case(200, "<html>not json</html>", "text/html")
+
+              print("=== AFTER FIX (fix/redact-token-in-async-exceptions) ===")
+              print(f"\n[{http_name}]:\n{http_msg}")
+              print(f"\nToken leaked in {http_name}? -> {DUMMY_SECRET in http_msg}")
+              print(f"\n[{json_name}]:\n{json_msg}")
+              print(f"\nToken leaked in {json_name}? -> {DUMMY_SECRET in json_msg}")
+
+              assert DUMMY_SECRET not in http_msg, "Token should NOT leak after fix"
+              assert DUMMY_SECRET not in json_msg, "Token should NOT leak after fix"
+
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as f:
+                      f.write("## AFTER Fix (`fix/redact-token-in-async-exceptions`)\n\n")
+                      f.write(f"- **{http_name}** leaked secret token: `{DUMMY_SECRET in http_msg}`\n")
+                      f.write(f"```text\n{http_msg}\n```\n")
+                      f.write(f"- **{json_name}** leaked secret token: `{DUMMY_SECRET in json_msg}`\n")
+                      f.write(f"```text\n{json_msg}\n```\n")
+
+          asyncio.run(main())
+          EOF
+      - name: Run new unit tests & full test suite
+        run: |
+          pytest -v tests/test_asyncio_helper_exceptions.py
+          pytest tests/
